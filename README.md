@@ -5,6 +5,8 @@
 CalBlock syncs your personal Google Calendar events to your work calendar as private "Busy" blocks, and automatically creates travel time blocks before and after events with physical locations using the Google Maps API.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Google Apps Script](https://img.shields.io/badge/Platform-Google%20Apps%20Script-4285F4)](https://developers.google.com/apps-script)
+[![GitHub stars](https://img.shields.io/github/stars/onderay/calblock?style=social)](https://github.com/onderay/calblock/stargazers)
 
 ---
 
@@ -324,20 +326,13 @@ The Maps Directions API returned an error. Common causes:
 
 ## Contributing
 
-Contributions are welcome! If you find a bug or want to add a feature:
+Contributions are welcome. For bug reports, feature requests, manual testing expectations, and the pull request workflow, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-1. Fork this repository
-2. Create a feature branch (`git checkout -b feature/my-feature`)
-3. Make your changes to `CalBlock.gs`
-4. Test by pasting into an Apps Script project and running `runSyncNow`
-5. Submit a pull request
+---
 
-**Ideas for contributions:**
-- Support for multiple transport modes (transit, cycling, walking)
-- Focus time block creation (find gaps and protect them)
-- Bidirectional sync
-- Support for multiple calendar pairs
-- A simple web dashboard (Apps Script HTML service)
+## Code of Conduct
+
+Participation in this project is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ---
 

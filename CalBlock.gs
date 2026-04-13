@@ -190,9 +190,18 @@ function syncPersonalToWork_(stats) {
 
       // Skip events marked as "free" (if transparency data is available)
       var rawId = personalEvent.getId();
-      var eventId = normalizeEventId_(rawId);
+      var baseId = normalizeEventId_(rawId);
+      // Create a unique instance ID for recurring events by appending the start time.
+      // CalendarApp.getId() returns the same base ID for every instance of a
+      // recurring event, so without this, all instances would collide on the same key.
+      var eventId = baseId;
+      if (!personalEvent.isAllDayEvent()) {
+        eventId = baseId + '_' + personalEvent.getStartTime().getTime();
+      } else {
+        eventId = baseId + '_' + personalEvent.getAllDayStartDate().getTime();
+      }
       if (hasTransparencyData) {
-        var transparency = transparencyMap[rawId] || transparencyMap[eventId];
+        var transparency = transparencyMap[rawId] || transparencyMap[baseId];
         if (transparency === 'transparent') {
           Logger.log('CalBlock: Skipping free/transparent event: ' + personalEvent.getTitle());
           return;
@@ -236,17 +245,18 @@ function syncPersonalToWork_(stats) {
           Logger.log('CalBlock: Updated block for: ' + eventId);
         }
       } else {
-        // New event — create a block
-        var newBlock;
-        if (personalEvent.isAllDayEvent()) {
-          newBlock = workCal.createAllDayEvent('Busy', personalEvent.getAllDayStartDate());
-        } else {
-          newBlock = workCal.createEvent(
-            'Busy',
-            personalEvent.getStartTime(),
-            personalEvent.getEndTime()
-          );
-        }
+        // New event — create a block (with rate-limit retry)
+        var newBlock = withCalendarRetry_(function () {
+          if (personalEvent.isAllDayEvent()) {
+            return workCal.createAllDayEvent('Busy', personalEvent.getAllDayStartDate());
+          } else {
+            return workCal.createEvent(
+              'Busy',
+              personalEvent.getStartTime(),
+              personalEvent.getEndTime()
+            );
+          }
+        });
 
         newBlock.setDescription(CONFIG.syncTagPrefix + ' Auto-synced — do not edit manually');
         newBlock.setVisibility(CalendarApp.Visibility.PRIVATE);
@@ -263,6 +273,9 @@ function syncPersonalToWork_(stats) {
           Logger.log('CalBlock: Stored physical address on block: ' + personalLocation.trim());
         }
 
+        // Add to lookup so recurring instances don't create duplicate blocks
+        blocksBySourceId[eventId] = newBlock;
+
         stats.personalSynced++;
         Logger.log('CalBlock: Created block for personal event: ' + eventId);
       }
@@ -275,7 +288,9 @@ function syncPersonalToWork_(stats) {
   Object.keys(blocksBySourceId).forEach(function (sourceId) {
     if (!processedSourceIds[sourceId]) {
       try {
-        blocksBySourceId[sourceId].deleteEvent();
+        withCalendarRetry_(function () {
+          blocksBySourceId[sourceId].deleteEvent();
+        });
         stats.personalDeleted++;
         Logger.log('CalBlock: Deleted orphaned block for: ' + sourceId);
       } catch (e) {
@@ -398,13 +413,15 @@ function syncTravelBlocks_(stats) {
           stats.travelUpdated++;
         }
       } else {
-        // Create new travel-to block
+        // Create new travel-to block (with rate-limit retry)
         var toStart = new Date(event.getStartTime().getTime() - totalMinutes * 60 * 1000);
-        var toBlock = workCal.createEvent(
-          CONFIG.travelTagPrefix + ' → ' + travelLabel,
-          toStart,
-          event.getStartTime()
-        );
+        var toBlock = withCalendarRetry_(function () {
+          return workCal.createEvent(
+            CONFIG.travelTagPrefix + ' → ' + travelLabel,
+            toStart,
+            event.getStartTime()
+          );
+        });
 
         toBlock.setDescription(
           CONFIG.travelTagPrefix +
@@ -460,12 +477,15 @@ function syncTravelBlocks_(stats) {
             stats.travelUpdated++;
           }
         } else {
+          // Create new return travel block (with rate-limit retry)
           var fromEnd = new Date(event.getEndTime().getTime() + returnTotal * 60 * 1000);
-          var fromBlock = workCal.createEvent(
-            CONFIG.travelTagPrefix + ' ← ' + travelLabel,
-            event.getEndTime(),
-            fromEnd
-          );
+          var fromBlock = withCalendarRetry_(function () {
+            return workCal.createEvent(
+              CONFIG.travelTagPrefix + ' ← ' + travelLabel,
+              event.getEndTime(),
+              fromEnd
+            );
+          });
 
           fromBlock.setDescription(
             CONFIG.travelTagPrefix +
@@ -495,7 +515,9 @@ function syncTravelBlocks_(stats) {
   Object.keys(travelBlocksByLinkedId).forEach(function (key) {
     if (!processedKeys[key]) {
       try {
-        travelBlocksByLinkedId[key].deleteEvent();
+        withCalendarRetry_(function () {
+          travelBlocksByLinkedId[key].deleteEvent();
+        });
         stats.travelDeleted++;
         Logger.log('CalBlock: Deleted orphaned travel block: ' + key);
       } catch (e) {
@@ -849,6 +871,56 @@ function hashString_(str) {
     hash = (hash * 33) ^ str.charCodeAt(i);
   }
   return (hash >>> 0).toString(36);
+}
+
+// ---------------------------------------------------------------------------
+// RATE LIMIT HANDLING — Retry with exponential backoff
+// ---------------------------------------------------------------------------
+
+/**
+ * Wrap a Calendar API call with retry logic for Google's rate limit errors.
+ * Google Calendar returns "You have been creating or deleting too many
+ * calendars or calendar events in a short time" when the quota is exceeded.
+ *
+ * Retries up to maxRetries times with exponential backoff (2s, 4s, 8s, ...).
+ * Also adds a small post-call throttle to space out consecutive writes.
+ *
+ * @param {Function} fn - A zero-argument function that performs the API call
+ *   and returns the result (e.g., the created CalendarEvent).
+ * @param {number} [maxRetries=3] - Maximum number of retry attempts.
+ * @return {*} The return value of fn().
+ * @throws {Error} The original error if all retries are exhausted.
+ */
+function withCalendarRetry_(fn, maxRetries) {
+  maxRetries = maxRetries || 3;
+  var baseDelay = 2000; // 2 seconds
+
+  for (var attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      var result = fn();
+      // Throttle after a successful write to avoid triggering the rate limit
+      // on the NEXT call. 500ms is enough to stay well within quotas.
+      Utilities.sleep(500);
+      return result;
+    } catch (e) {
+      var isRateLimit =
+        e.message &&
+        (e.message.indexOf('too many calendars or calendar events') !== -1 ||
+         e.message.indexOf('Rate Limit Exceeded') !== -1 ||
+         e.message.indexOf('Calendar usage limits exceeded') !== -1);
+
+      if (isRateLimit && attempt < maxRetries) {
+        var delay = baseDelay * Math.pow(2, attempt); // 2s, 4s, 8s
+        Logger.log(
+          'CalBlock: Rate limited — retrying in ' + (delay / 1000) +
+          's (attempt ' + (attempt + 1) + '/' + maxRetries + ')'
+        );
+        Utilities.sleep(delay);
+      } else {
+        throw e; // Not a rate limit error, or retries exhausted
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

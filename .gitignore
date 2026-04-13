@@ -3,6 +3,9 @@ CalBlock-*.gs
 *.backup.gs
 *.bak
 
+# Personal agent notes
+AGENTS.md
+
 # Claude Code local settings
 .claude/
 

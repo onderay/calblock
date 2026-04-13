@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 const CONFIG = {
   // Calendar IDs
-  personalCalendarId: 'your-email@gmail.com',   // Shared TO work account (read-only)
+  personalCalendarId: 'your-personal-email@gmail.com',   // Shared TO work account (read-only)
   workCalendarId: 'primary',                       // Native work calendar
 
   // Travel time
@@ -589,7 +589,7 @@ function fetchTravelTime_(origin, destination) {
  *
  * Returns an array of raw event objects from the API.
  */
-function fetchPersonalEvents_(calendarId, startDate, endDate) {
+function fetchPersonalEventsAdvanced_(calendarId, startDate, endDate) {
   var allEvents = [];
   var pageToken = null;
 

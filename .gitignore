@@ -1,0 +1,15 @@
+# Backup/snapshot script files (may contain hardcoded secrets)
+CalBlock-*.gs
+*.backup.gs
+*.bak
+
+# Claude Code local settings
+.claude/
+
+# macOS
+.DS_Store
+
+# Editor files
+*.swp
+*.swo
+*~

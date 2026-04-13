@@ -16,6 +16,7 @@ const CONFIG = {
   mapsApiKey: '',                                  // TODO: Set your Google Maps API key
   travelTimeBufferMin: 10,                         // Extra buffer on top of Maps estimate
   defaultTravelMinutes: 30,                        // Fallback if Maps API fails or location is vague
+  maxDriveTravelMinutes: 180,                      // Skip travel blocks if drive time exceeds this (interstate/overseas — you'd fly)
 
   // Sync behaviour
   syncWindowDays: 14,                              // How far ahead to sync
@@ -34,9 +35,56 @@ const CONFIG = {
 };
 
 // ---------------------------------------------------------------------------
+// ADAPTIVE THROTTLE — Slows down API calls when rate limits are encountered
+// ---------------------------------------------------------------------------
+var _throttleMs = 250;        // Current delay between Calendar API writes (ms)
+var _rateLimitHitCount = 0;   // Number of rate limit errors this execution
+
+/** Pause between Calendar API writes to stay within quotas. */
+function calendarThrottle_() {
+  Utilities.sleep(_throttleMs);
+}
+
+/** Escalate throttle after a rate limit hit — doubles the inter-call delay. */
+function escalateThrottle_() {
+  _rateLimitHitCount++;
+  _throttleMs = Math.min(3000, 250 * Math.pow(2, _rateLimitHitCount));
+  Logger.log('CalBlock: Throttle escalated to ' + _throttleMs + 'ms (rate limit hit #' + _rateLimitHitCount + ')');
+}
+
+/**
+ * Set all metadata on a newly created calendar block with throttling between
+ * each API call to avoid triggering Google's rate limits.
+ *
+ * @param {CalendarEvent} block - The event to configure.
+ * @param {string} description - The description text.
+ * @param {Object} tags - Key-value pairs to set as tags.
+ */
+function setBlockMetadata_(block, description, tags) {
+  block.setDescription(description);
+  calendarThrottle_();
+  block.setVisibility(CalendarApp.Visibility.PRIVATE);
+  calendarThrottle_();
+  block.removeAllReminders();
+  calendarThrottle_();
+  var keys = Object.keys(tags);
+  for (var i = 0; i < keys.length; i++) {
+    block.setTag(keys[i], tags[keys[i]]);
+    if (i < keys.length - 1) calendarThrottle_();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // MAIN ENTRY POINT — Called by the 10-minute trigger
 // ---------------------------------------------------------------------------
 function syncAll() {
+  // Prevent concurrent runs — if a previous trigger is still executing, skip
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) {
+    Logger.log('CalBlock: Another sync is already running — skipping this run');
+    return;
+  }
+
   const stats = {
     personalSynced: 0,
     personalUpdated: 0,
@@ -92,6 +140,8 @@ function syncAll() {
     } catch (mailErr) {
       Logger.log('CalBlock: Could not send error email — ' + mailErr.message);
     }
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -157,11 +207,29 @@ function syncPersonalToWork_(stats) {
   Logger.log('CalBlock: Found ' + existingBlocks.length + ' existing sync blocks');
 
   // Build lookup of existing blocks by source event ID (normalized)
+  // Uses tag first, then falls back to parsing the description (tags can be
+  // unreliable in CalendarApp across runs). Also deduplicates — if multiple
+  // blocks share the same sourceId, keep the first and delete the rest.
   var blocksBySourceId = {};
   existingBlocks.forEach(function (block) {
     var sourceId = block.getTag('sourceEventId');
+    if (!sourceId) {
+      sourceId = extractIdFromDescription_(block.getDescription(), 'sourceId');
+    }
     if (sourceId) {
-      blocksBySourceId[normalizeEventId_(sourceId)] = block;
+      var normId = normalizeEventId_(sourceId);
+      if (blocksBySourceId[normId]) {
+        // Duplicate detected — delete this one, keep the first
+        try {
+          block.deleteEvent();
+          stats.personalDeleted++;
+          Logger.log('CalBlock: Deleted duplicate sync block for: ' + normId);
+        } catch (e) {
+          stats.errors.push('Error deleting duplicate sync block: ' + e.message);
+        }
+      } else {
+        blocksBySourceId[normId] = block;
+      }
     }
   });
 
@@ -258,18 +326,22 @@ function syncPersonalToWork_(stats) {
           }
         });
 
-        newBlock.setDescription(CONFIG.syncTagPrefix + ' Auto-synced — do not edit manually');
-        newBlock.setVisibility(CalendarApp.Visibility.PRIVATE);
-        newBlock.removeAllReminders();
-        newBlock.setTag('sourceEventId', eventId);
-        newBlock.setTag('sourceCalendar', CONFIG.personalCalendarId);
-        newBlock.setTag('lastSyncHash', eventHash);
-        newBlock.setTag('managedBy', CONFIG.syncTagPrefix);
-
-        // Store physical address as a hidden tag (not visible on calendar,
-        // but readable by the travel blocking feature)
+        var blockTags = {
+          sourceEventId: eventId,
+          sourceCalendar: CONFIG.personalCalendarId,
+          lastSyncHash: eventHash,
+          managedBy: CONFIG.syncTagPrefix,
+        };
         if (hasPhysicalAddress) {
-          newBlock.setTag('physicalAddress', personalLocation.trim());
+          blockTags.physicalAddress = personalLocation.trim();
+        }
+        setBlockMetadata_(
+          newBlock,
+          CONFIG.syncTagPrefix + ' Auto-synced — do not edit manually\n[sourceId:' + eventId + ']',
+          blockTags
+        );
+
+        if (hasPhysicalAddress) {
           Logger.log('CalBlock: Stored physical address on block: ' + personalLocation.trim());
         }
 
@@ -344,12 +416,31 @@ function syncTravelBlocks_(stats) {
   const existingTravelBlocks = getTaggedEvents_(workCal, CONFIG.travelTagPrefix, now, endDate);
   const travelBlocksByLinkedId = {};
   existingTravelBlocks.forEach(function (block) {
-    const linkedId = block.getTag('linkedEventId');
-    const direction = block.getTag('travelDirection') || 'to';
+    var linkedId = block.getTag('linkedEventId');
+    if (!linkedId) {
+      linkedId = extractIdFromDescription_(block.getDescription(), 'linkedId');
+    }
+    var direction = block.getTag('travelDirection');
+    if (!direction) {
+      direction = extractIdFromDescription_(block.getDescription(), 'direction');
+    }
+    if (!direction) {
+      direction = 'to';
+    }
     if (linkedId) {
-      // Store under normalized key
       var normKey = normalizeEventId_(linkedId) + '_' + direction;
-      travelBlocksByLinkedId[normKey] = block;
+      if (travelBlocksByLinkedId[normKey]) {
+        // Duplicate detected — delete this one, keep the first
+        try {
+          block.deleteEvent();
+          stats.travelDeleted++;
+          Logger.log('CalBlock: Deleted duplicate travel block: ' + normKey);
+        } catch (e) {
+          stats.errors.push('Error deleting duplicate travel block: ' + e.message);
+        }
+      } else {
+        travelBlocksByLinkedId[normKey] = block;
+      }
     }
   });
 
@@ -391,6 +482,13 @@ function syncTravelBlocks_(stats) {
       }
 
       var travelMinutes = getCachedTravelTime_(origin, eventLocation);
+
+      // Skip travel blocks for long-distance trips (interstate/overseas — you'd fly, not drive)
+      if (CONFIG.maxDriveTravelMinutes && travelMinutes > CONFIG.maxDriveTravelMinutes) {
+        Logger.log('CalBlock: Skipping travel for "' + eventTitle + '" — ' + travelMinutes + ' min drive exceeds threshold (' + CONFIG.maxDriveTravelMinutes + ' min). Likely interstate/overseas.');
+        continue;
+      }
+
       var totalMinutes = travelMinutes + CONFIG.travelTimeBufferMin;
       var travelHash = hashString_(
         event.getStartTime().getTime() + '|' + eventLocation + '|' + origin + '|to'
@@ -423,20 +521,22 @@ function syncTravelBlocks_(stats) {
           );
         });
 
-        toBlock.setDescription(
+        setBlockMetadata_(
+          toBlock,
           CONFIG.travelTagPrefix +
             ' Auto-generated travel time — do not edit manually\n' +
+            '[linkedId:' + eventId + '][direction:to]\n' +
             'From: ' + origin + '\n' +
             'To: ' + eventLocation + '\n' +
-            'Estimated: ' + travelMinutes + ' min + ' + CONFIG.travelTimeBufferMin + ' min buffer'
+            'Estimated: ' + travelMinutes + ' min + ' + CONFIG.travelTimeBufferMin + ' min buffer',
+          {
+            linkedEventId: eventId,
+            travelDirection: 'to',
+            travelMinutes: String(totalMinutes),
+            lastSyncHash: travelHash,
+            managedBy: CONFIG.travelTagPrefix,
+          }
         );
-        toBlock.setVisibility(CalendarApp.Visibility.PRIVATE);
-        toBlock.removeAllReminders();
-        toBlock.setTag('linkedEventId', eventId);
-        toBlock.setTag('travelDirection', 'to');
-        toBlock.setTag('travelMinutes', String(totalMinutes));
-        toBlock.setTag('lastSyncHash', travelHash);
-        toBlock.setTag('managedBy', CONFIG.travelTagPrefix);
 
         stats.travelCreated++;
         Logger.log('CalBlock: Created travel-to block for: ' + eventTitle + ' (' + totalMinutes + ' min)');
@@ -487,20 +587,22 @@ function syncTravelBlocks_(stats) {
             );
           });
 
-          fromBlock.setDescription(
+          setBlockMetadata_(
+            fromBlock,
             CONFIG.travelTagPrefix +
               ' Auto-generated return travel time — do not edit manually\n' +
+              '[linkedId:' + eventId + '][direction:from]\n' +
               'From: ' + eventLocation + '\n' +
               'To: ' + CONFIG.homeAddress + '\n' +
-              'Estimated: ' + returnMinutes + ' min + ' + CONFIG.travelTimeBufferMin + ' min buffer'
+              'Estimated: ' + returnMinutes + ' min + ' + CONFIG.travelTimeBufferMin + ' min buffer',
+            {
+              linkedEventId: eventId,
+              travelDirection: 'from',
+              travelMinutes: String(returnTotal),
+              lastSyncHash: returnHash,
+              managedBy: CONFIG.travelTagPrefix,
+            }
           );
-          fromBlock.setVisibility(CalendarApp.Visibility.PRIVATE);
-          fromBlock.removeAllReminders();
-          fromBlock.setTag('linkedEventId', eventId);
-          fromBlock.setTag('travelDirection', 'from');
-          fromBlock.setTag('travelMinutes', String(returnTotal));
-          fromBlock.setTag('lastSyncHash', returnHash);
-          fromBlock.setTag('managedBy', CONFIG.travelTagPrefix);
 
           stats.travelCreated++;
           Logger.log('CalBlock: Created return travel block for: ' + eventTitle + ' (' + returnTotal + ' min)');
@@ -822,6 +924,19 @@ function isGeocodableAddress_(location) {
 }
 
 /**
+ * Extract an embedded ID from an event description.
+ * Descriptions contain fallback IDs in the format [key:value] because
+ * CalendarApp.getTag() can be unreliable across script executions.
+ * e.g. extractIdFromDescription_("[CalBlock]...\n[sourceId:abc123]", "sourceId") → "abc123"
+ */
+function extractIdFromDescription_(description, keyName) {
+  if (!description) return null;
+  var pattern = new RegExp('\\[' + keyName + ':([^\\]]+)\\]');
+  var match = description.match(pattern);
+  return match ? match[1] : null;
+}
+
+/**
  * Normalize a Google Calendar event ID for consistent matching.
  * CalendarApp.getId() returns IDs in inconsistent formats:
  *   - "abc123" (short form)
@@ -882,25 +997,25 @@ function hashString_(str) {
  * Google Calendar returns "You have been creating or deleting too many
  * calendars or calendar events in a short time" when the quota is exceeded.
  *
- * Retries up to maxRetries times with exponential backoff (2s, 4s, 8s, ...).
- * Also adds a small post-call throttle to space out consecutive writes.
+ * Retries up to maxRetries times with exponential backoff (5s, 10s, 20s, 40s, 80s).
+ * Uses the adaptive throttle system to pace consecutive writes — the inter-call
+ * delay escalates automatically when rate limits are hit, slowing down ALL
+ * subsequent Calendar API calls for the remainder of the execution.
  *
  * @param {Function} fn - A zero-argument function that performs the API call
  *   and returns the result (e.g., the created CalendarEvent).
- * @param {number} [maxRetries=3] - Maximum number of retry attempts.
+ * @param {number} [maxRetries=5] - Maximum number of retry attempts.
  * @return {*} The return value of fn().
  * @throws {Error} The original error if all retries are exhausted.
  */
 function withCalendarRetry_(fn, maxRetries) {
-  maxRetries = maxRetries || 3;
-  var baseDelay = 2000; // 2 seconds
+  maxRetries = maxRetries || 5;
+  var baseDelay = 5000; // 5 seconds
 
   for (var attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       var result = fn();
-      // Throttle after a successful write to avoid triggering the rate limit
-      // on the NEXT call. 500ms is enough to stay well within quotas.
-      Utilities.sleep(500);
+      calendarThrottle_();
       return result;
     } catch (e) {
       var isRateLimit =
@@ -910,7 +1025,8 @@ function withCalendarRetry_(fn, maxRetries) {
          e.message.indexOf('Calendar usage limits exceeded') !== -1);
 
       if (isRateLimit && attempt < maxRetries) {
-        var delay = baseDelay * Math.pow(2, attempt); // 2s, 4s, 8s
+        escalateThrottle_();
+        var delay = baseDelay * Math.pow(2, attempt); // 5s, 10s, 20s, 40s, 80s
         Logger.log(
           'CalBlock: Rate limited — retrying in ' + (delay / 1000) +
           's (attempt ' + (attempt + 1) + '/' + maxRetries + ')'

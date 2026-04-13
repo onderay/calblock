@@ -61,11 +61,11 @@ function escalateThrottle_() {
  * @param {Object} tags - Key-value pairs to set as tags.
  */
 function setBlockMetadata_(block, description, tags) {
-  block.setDescription(description);
-  calendarThrottle_();
   block.setVisibility(CalendarApp.Visibility.PRIVATE);
   calendarThrottle_();
   block.removeAllReminders();
+  calendarThrottle_();
+  block.setDescription(description);
   calendarThrottle_();
   var keys = Object.keys(tags);
   for (var i = 0; i < keys.length; i++) {
@@ -271,7 +271,7 @@ function syncPersonalToWork_(stats) {
       if (hasTransparencyData) {
         var transparency = transparencyMap[rawId] || transparencyMap[baseId];
         if (transparency === 'transparent') {
-          Logger.log('CalBlock: Skipping free/transparent event: ' + personalEvent.getTitle());
+          Logger.log('CalBlock: Skipping free/transparent personal event');
           return;
         }
       }
@@ -340,11 +340,6 @@ function syncPersonalToWork_(stats) {
           CONFIG.syncTagPrefix + ' Auto-synced — do not edit manually\n[sourceId:' + eventId + ']',
           blockTags
         );
-
-        if (hasPhysicalAddress) {
-          Logger.log('CalBlock: Stored physical address on block: ' + personalLocation.trim());
-        }
-
         // Add to lookup so recurring instances don't create duplicate blocks
         blocksBySourceId[eventId] = newBlock;
 
@@ -398,7 +393,7 @@ function syncTravelBlocks_(stats) {
     if (!addr) return false;
     // Skip events AT the home address — no travel needed
     if (normalizeAddress_(addr) === normalizeAddress_(CONFIG.homeAddress)) {
-      Logger.log('CalBlock: Skipping travel for home-address event: ' + event.getTitle());
+      Logger.log('CalBlock: Skipping travel for event at home address');
       return false;
     }
     return true;
@@ -485,7 +480,13 @@ function syncTravelBlocks_(stats) {
 
       // Skip travel blocks for long-distance trips (interstate/overseas — you'd fly, not drive)
       if (CONFIG.maxDriveTravelMinutes && travelMinutes > CONFIG.maxDriveTravelMinutes) {
-        Logger.log('CalBlock: Skipping travel for "' + eventTitle + '" — ' + travelMinutes + ' min drive exceeds threshold (' + CONFIG.maxDriveTravelMinutes + ' min). Likely interstate/overseas.');
+        Logger.log(
+          'CalBlock: Skipping travel block — drive time ' +
+            travelMinutes +
+            ' min exceeds threshold (' +
+            CONFIG.maxDriveTravelMinutes +
+            ' min)'
+        );
         continue;
       }
 
@@ -539,7 +540,7 @@ function syncTravelBlocks_(stats) {
         );
 
         stats.travelCreated++;
-        Logger.log('CalBlock: Created travel-to block for: ' + eventTitle + ' (' + totalMinutes + ' min)');
+        Logger.log('CalBlock: Created travel-to block for event ' + redactIdentifier_(eventId));
       }
 
       // --- RETURN TRAVEL (from event → home) ---
@@ -605,11 +606,13 @@ function syncTravelBlocks_(stats) {
           );
 
           stats.travelCreated++;
-          Logger.log('CalBlock: Created return travel block for: ' + eventTitle + ' (' + returnTotal + ' min)');
+          Logger.log('CalBlock: Created return travel block for event ' + redactIdentifier_(eventId));
         }
       }
     } catch (e) {
-      stats.errors.push('Error processing travel for "' + eventTitle + '": ' + e.message);
+      stats.errors.push(
+        'Error processing travel for event ' + redactIdentifier_(eventId) + ': ' + e.message
+      );
     }
   }
 
@@ -647,7 +650,7 @@ function getCachedTravelTime_(origin, destination) {
   var cached = cache.get(cacheKey);
 
   if (cached) {
-    Logger.log('CalBlock: Cache hit for travel: ' + origin.substring(0, 30) + ' → ' + destination.substring(0, 30));
+    Logger.log('CalBlock: Cache hit for travel route ' + redactIdentifier_(cacheKey));
     return parseInt(cached, 10);
   }
 
@@ -682,9 +685,7 @@ function fetchTravelTime_(origin, destination) {
         : leg.duration.value;
       var minutes = Math.ceil(seconds / 60);
       Logger.log(
-        'CalBlock: Maps API — ' +
-          origin.substring(0, 30) + ' → ' + destination.substring(0, 30) +
-          ' = ' + minutes + ' min'
+        'CalBlock: Maps API returned ' + minutes + ' min for route ' + redactIdentifier_(origin + '|' + destination)
       );
       return minutes;
     } else {
@@ -901,13 +902,21 @@ function isGeocodableAddress_(location) {
       }
 
       Logger.log(
-        'CalBlock: Geocode "' + location.substring(0, 40) + '" → ' +
-        (isPhysical ? 'PHYSICAL' : 'NOT PHYSICAL') +
-        ' (types: ' + types.join(', ') + ')'
+        'CalBlock: Geocode ' +
+          redactIdentifier_(location) +
+          ' → ' +
+          (isPhysical ? 'PHYSICAL' : 'NOT PHYSICAL') +
+          ' (types: ' +
+          types.join(', ') +
+          ')'
       );
     } else {
       Logger.log(
-        'CalBlock: Geocode "' + location.substring(0, 40) + '" → NO RESULTS (status: ' + data.status + ')'
+        'CalBlock: Geocode ' +
+          redactIdentifier_(location) +
+          ' → NO RESULTS (status: ' +
+          data.status +
+          ')'
       );
     }
 
@@ -917,7 +926,7 @@ function isGeocodableAddress_(location) {
 
     return isPhysical;
   } catch (e) {
-    Logger.log('CalBlock: Geocoding error for "' + location.substring(0, 40) + '": ' + e.message);
+    Logger.log('CalBlock: Geocoding error for ' + redactIdentifier_(location) + ': ' + e.message);
     // On error, assume it's NOT a physical address (safe default — don't create wrong blocks)
     return false;
   }
@@ -986,6 +995,14 @@ function hashString_(str) {
     hash = (hash * 33) ^ str.charCodeAt(i);
   }
   return (hash >>> 0).toString(36);
+}
+
+/**
+ * Redact an identifier or address for logs while keeping enough stability for debugging.
+ */
+function redactIdentifier_(value) {
+  if (!value) return 'unknown';
+  return hashString_(String(value)).substring(0, 8);
 }
 
 // ---------------------------------------------------------------------------

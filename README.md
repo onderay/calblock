@@ -30,7 +30,7 @@ CalBlock is a single Google Apps Script file that runs under your **work Google 
 1. Read your personal calendar (shared read-only to your work account) via the Calendar API v3
 2. Create/update/delete "Busy" blocks on your work calendar for each personal event
 3. Scan all work calendar events for physical locations
-4. Calculate drive times using the Google Maps Directions API
+4. Calculate drive times using the Google Maps Routes API
 5. Create travel buffer blocks before and after those events
 
 The script stores metadata (source event IDs, hashes, addresses) as hidden tags on calendar events -- no external database needed.
@@ -51,7 +51,7 @@ Before starting, you'll need:
 - A **personal Google account** (the source calendar)
 - A **work Google account** with Google Workspace (the target calendar)
 - Apps Script enabled on your work account (most Workspace orgs have this on by default)
-- A **Google Maps API key** with Directions API and Geocoding API enabled (free tier is more than enough for personal use)
+- A **Google Maps API key** with Routes API and Geocoding API enabled (free tier is more than enough for personal use)
 
 **Time estimate:** 30--45 minutes for the full setup.
 
@@ -85,7 +85,7 @@ This gives the script read-only access to your personal events.
 
 ### Step 3: Get a Google Maps API Key
 
-The Maps API is used for two things: validating that event locations are real physical addresses (Geocoding API) and calculating drive times (Directions API).
+The Maps API is used for two things: validating that event locations are real physical addresses (Geocoding API) and calculating drive times (Routes API).
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/) (either Google account works)
 2. Create a new project or use an existing one:
@@ -94,17 +94,20 @@ The Maps API is used for two things: validating that event locations are real ph
    - Click **Create**
 3. Make sure the new project is selected
 4. Go to **APIs & Services > Library**
-5. Search for **"Directions API"** > click it > click **Enable**
+5. Search for **"Routes API"** > click it > click **Enable**
 6. Search for **"Geocoding API"** > click it > click **Enable**
 7. Go to **APIs & Services > Credentials**
 8. Click **"+ Create Credentials" > "API key"**
 9. Copy the API key -- you'll need it in Step 6
 10. **Recommended:** Click on the API key to restrict it:
     - Under "API restrictions", select **"Restrict key"**
-    - Select **"Directions API"** and **"Geocoding API"**
+    - Select **"Routes API"** and **"Geocoding API"**
+    - Leave "Application restrictions" on **None** (Apps Script calls Maps from Google's servers)
     - Click **Save**
 
-> **Billing:** The Directions API requires a billing account, but Google provides $200/month in free credit. For personal use (5--20 API calls/day), you'll never come close to exceeding it.
+> **Billing:** The Maps APIs require a billing account, but each API has a free monthly usage allowance. For personal use (5--20 API calls/day), you'll stay well within it.
+>
+> **Note:** CalBlock uses the Routes API, not the legacy Directions API — Google no longer lets new projects enable Directions API.
 
 ### Step 4: Create the Apps Script Project
 
@@ -226,6 +229,28 @@ The morning after setup:
 
 ---
 
+## Restore local env files
+
+The env-sync helper is installed with namespace `env-sync: calblock` and vault **Private**.
+
+No gitignored local env files were found. `FILES=()` is intentionally empty; no vault access is needed until files are configured.
+
+```sh
+scripts/env-sync.sh check        # compare; report variable names only
+scripts/env-sync.sh pull         # restore missing files; preserve differing local files
+scripts/env-sync.sh pull --force # overwrite local files, only with explicit approval
+```
+
+Install and sign in to the 1Password CLI (`op`) before restoring files. Nothing runs automatically because CLI access can ask for Touch ID. `check` exits 1 if files are missing or differ; plain `pull` leaves differing local files unchanged and exits 1.
+
+After an intentional local change, with approval, update the matching Document:
+
+```sh
+op document edit "env-sync: calblock/<path>" <path> --vault Private
+```
+
+Only local checkouts are covered. Deployed secrets still need the app's existing deployment workflow. Avoid `pull --force` when you intend to keep local changes.
+
 ## Configuration Reference
 
 | Setting | Default | Description |
@@ -233,7 +258,7 @@ The morning after setup:
 | `personalCalendarId` | *(required)* | Your personal Gmail address (the calendar shared to your work account) |
 | `workCalendarId` | `'primary'` | Your work calendar ID. `'primary'` uses your main work calendar. |
 | `homeAddress` | *(required for travel)* | Your home address, used as the default origin for travel time calculations |
-| `mapsApiKey` | *(required for travel)* | Google Maps API key with Directions and Geocoding APIs enabled |
+| `mapsApiKey` | *(required for travel)* | Google Maps API key with Routes and Geocoding APIs enabled |
 | `travelTimeBufferMin` | `10` | Extra minutes added on top of the Maps estimate |
 | `defaultTravelMinutes` | `30` | Fallback travel time if the Maps API fails or can't calculate a route |
 | `syncWindowDays` | `14` | How many days ahead to sync |
@@ -302,11 +327,11 @@ Check the execution log for `CalBlock: Geocode` lines. The script validates each
 
 ### Travel time seems wrong
 - Verify your `homeAddress` is specific enough for Google Maps
-- Check that your Maps API key has the **Directions API** enabled (not just Geocoding)
-- Ensure billing is set up on the Google Cloud project (Directions API requires it, even on the free tier)
+- Check that your Maps API key has the **Routes API** enabled (not just Geocoding)
+- Ensure billing is set up on the Google Cloud project (the Maps APIs require it, even on the free tier)
 
 ### "Using default" for travel time
-The Maps Directions API returned an error. Common causes:
+The Maps Routes API returned an error. Common causes:
 - API key is incorrect or restricted to wrong APIs
 - Billing not enabled on the Cloud project
 - Origin or destination address is too vague for routing

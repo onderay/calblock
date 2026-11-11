@@ -16,3 +16,6 @@ AGENTS.md
 *.swp
 *.swo
 *~
+
+# Local secrets
+.env.local

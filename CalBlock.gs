@@ -61,17 +61,22 @@ function escalateThrottle_() {
  * @param {Object} tags - Key-value pairs to set as tags.
  */
 function setBlockMetadata_(block, description, tags) {
-  block.setVisibility(CalendarApp.Visibility.PRIVATE);
-  calendarThrottle_();
-  block.removeAllReminders();
-  calendarThrottle_();
-  block.setDescription(description);
-  calendarThrottle_();
+  withCalendarRetry_(function () {
+    block.setDescription(description);
+  });
   var keys = Object.keys(tags);
   for (var i = 0; i < keys.length; i++) {
-    block.setTag(keys[i], tags[keys[i]]);
-    if (i < keys.length - 1) calendarThrottle_();
+    var key = keys[i];
+    withCalendarRetry_(function () {
+      block.setTag(key, tags[key]);
+    });
   }
+  withCalendarRetry_(function () {
+    block.setVisibility(CalendarApp.Visibility.PRIVATE);
+  });
+  withCalendarRetry_(function () {
+    block.removeAllReminders();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -155,12 +160,14 @@ function syncPersonalToWork_(stats) {
   // 1. Fetch personal events using CalendarApp (reliable for shared calendars)
   var personalCal;
   try {
-    personalCal = CalendarApp.getCalendarById(CONFIG.personalCalendarId);
+    personalCal = withCalendarReadRetry_(function () {
+      return CalendarApp.getCalendarById(CONFIG.personalCalendarId);
+    });
   } catch (e) {
     stats.errors.push(
       'Cannot access personal calendar (' +
         CONFIG.personalCalendarId +
-        '). Is it shared with this account? Error: ' + e.message
+        '). Is it shared with this account? Error: ' + calendarErrorMessage_(e)
     );
     return;
   }
@@ -174,7 +181,18 @@ function syncPersonalToWork_(stats) {
     return;
   }
 
-  var personalEvents = personalCal.getEvents(now, endDate);
+  var personalEvents;
+  try {
+    personalEvents = withCalendarReadRetry_(function () {
+      return personalCal.getEvents(now, endDate);
+    });
+  } catch (e) {
+    stats.errors.push(
+      'Cannot fetch personal calendar events; skipping personal sync so existing blocks are not deleted on a partial read. Error: ' +
+        calendarErrorMessage_(e)
+    );
+    return;
+  }
   Logger.log('CalBlock: Found ' + personalEvents.length + ' personal events in window');
 
   // 2. Build transparency lookup using Advanced Calendar Service (best-effort)
@@ -197,13 +215,29 @@ function syncPersonalToWork_(stats) {
         Object.keys(transparencyMap).length + ' events');
     }
   } catch (e) {
-    Logger.log('CalBlock: Advanced Calendar API unavailable (' + e.message +
+    Logger.log('CalBlock: Advanced Calendar API unavailable (' + calendarErrorMessage_(e) +
       '). Free/busy filtering disabled — all non-declined events will sync.');
   }
 
   // 3. Get existing CalBlock blocks from work calendar
-  var workCal = CalendarApp.getCalendarById(CONFIG.workCalendarId);
-  var existingBlocks = getTaggedEvents_(workCal, CONFIG.syncTagPrefix, now, endDate);
+  var workCal;
+  var existingBlocks;
+  try {
+    workCal = withCalendarReadRetry_(function () {
+      return CalendarApp.getCalendarById(CONFIG.workCalendarId);
+    });
+    if (!workCal) {
+      stats.errors.push('Work calendar not found: ' + CONFIG.workCalendarId);
+      return;
+    }
+    existingBlocks = getTaggedEvents_(workCal, CONFIG.syncTagPrefix, now, endDate);
+  } catch (e) {
+    stats.errors.push(
+      'Cannot read existing work calendar blocks; skipping personal sync so blocks are not duplicated or deleted from a partial read. Error: ' +
+        calendarErrorMessage_(e)
+    );
+    return;
+  }
   Logger.log('CalBlock: Found ' + existingBlocks.length + ' existing sync blocks');
 
   // Build lookup of existing blocks by source event ID (normalized)
@@ -211,62 +245,106 @@ function syncPersonalToWork_(stats) {
   // unreliable in CalendarApp across runs). Also deduplicates — if multiple
   // blocks share the same sourceId, keep the first and delete the rest.
   var blocksBySourceId = {};
+  var existingBlockReadFailed = false;
   existingBlocks.forEach(function (block) {
-    var sourceId = block.getTag('sourceEventId');
-    if (!sourceId) {
-      sourceId = extractIdFromDescription_(block.getDescription(), 'sourceId');
-    }
-    if (sourceId) {
-      var normId = normalizeEventId_(sourceId);
-      if (blocksBySourceId[normId]) {
-        // Duplicate detected — delete this one, keep the first
-        try {
-          block.deleteEvent();
-          stats.personalDeleted++;
-          Logger.log('CalBlock: Deleted duplicate sync block for: ' + normId);
-        } catch (e) {
-          stats.errors.push('Error deleting duplicate sync block: ' + e.message);
-        }
-      } else {
-        blocksBySourceId[normId] = block;
+    try {
+      var sourceId = withCalendarReadRetry_(function () {
+        return block.getTag('sourceEventId');
+      });
+      if (!sourceId) {
+        sourceId = extractIdFromDescription_(
+          withCalendarReadRetry_(function () {
+            return block.getDescription();
+          }),
+          'sourceId'
+        );
       }
+      if (sourceId) {
+        var normId = normalizeEventId_(sourceId);
+        if (blocksBySourceId[normId]) {
+          // Duplicate detected — delete this one, keep the first
+          try {
+            withCalendarRetry_(function () {
+              block.deleteEvent();
+            });
+            stats.personalDeleted++;
+            Logger.log('CalBlock: Deleted duplicate sync block for: ' + normId);
+          } catch (e) {
+            stats.errors.push('Error deleting duplicate sync block: ' + calendarErrorMessage_(e));
+          }
+        } else {
+          blocksBySourceId[normId] = block;
+        }
+      }
+    } catch (e) {
+      existingBlockReadFailed = true;
+      stats.errors.push('Error reading existing sync block metadata: ' + calendarErrorMessage_(e));
     }
   });
+  if (existingBlockReadFailed) {
+    stats.errors.push(
+      'Skipped personal sync because existing block metadata could not be read safely.'
+    );
+    return;
+  }
 
   // 4. Process personal events
   var processedSourceIds = {};
+  var personalProcessingHadErrors = false;
 
   personalEvents.forEach(function (personalEvent) {
     try {
+      var isAllDay = withCalendarReadRetry_(function () {
+        return personalEvent.isAllDayEvent();
+      });
+
       // Skip all-day events unless configured to sync them
-      if (personalEvent.isAllDayEvent() && !CONFIG.syncAllDayEvents) {
+      if (isAllDay && !CONFIG.syncAllDayEvents) {
         return;
       }
 
+      var myStatus = withCalendarReadRetry_(function () {
+        return personalEvent.getMyStatus();
+      });
+
       // Skip declined events
-      if (personalEvent.getMyStatus() === CalendarApp.GuestStatus.NO) {
+      if (myStatus === CalendarApp.GuestStatus.NO) {
         return;
       }
 
       // Skip tentative events if configured
       if (
         !CONFIG.syncTentativeEvents &&
-        personalEvent.getMyStatus() === CalendarApp.GuestStatus.MAYBE
+        myStatus === CalendarApp.GuestStatus.MAYBE
       ) {
         return;
       }
 
       // Skip events marked as "free" (if transparency data is available)
-      var rawId = personalEvent.getId();
+      var rawId = withCalendarReadRetry_(function () {
+        return personalEvent.getId();
+      });
       var baseId = normalizeEventId_(rawId);
       // Create a unique instance ID for recurring events by appending the start time.
       // CalendarApp.getId() returns the same base ID for every instance of a
       // recurring event, so without this, all instances would collide on the same key.
       var eventId = baseId;
-      if (!personalEvent.isAllDayEvent()) {
-        eventId = baseId + '_' + personalEvent.getStartTime().getTime();
+      var startTime = null;
+      var endTime = null;
+      var allDayStartDate = null;
+      if (!isAllDay) {
+        startTime = withCalendarReadRetry_(function () {
+          return personalEvent.getStartTime();
+        });
+        endTime = withCalendarReadRetry_(function () {
+          return personalEvent.getEndTime();
+        });
+        eventId = baseId + '_' + startTime.getTime();
       } else {
-        eventId = baseId + '_' + personalEvent.getAllDayStartDate().getTime();
+        allDayStartDate = withCalendarReadRetry_(function () {
+          return personalEvent.getAllDayStartDate();
+        });
+        eventId = baseId + '_' + allDayStartDate.getTime();
       }
       if (hasTransparencyData) {
         var transparency = transparencyMap[rawId] || transparencyMap[baseId];
@@ -278,50 +356,78 @@ function syncPersonalToWork_(stats) {
 
       processedSourceIds[eventId] = true;
 
-      // Check if this personal event has a physical address for travel blocking
-      var personalLocation = personalEvent.getLocation();
-      var hasPhysicalAddress =
-        personalLocation &&
-        personalLocation.trim().length > 0 &&
-        isPhysicalAddress_(personalLocation.trim());
+      // Store address-like locations in a hidden tag for travel blocking.
+      // Only the cheap heuristic runs here; the Maps geocode check runs at
+      // travel-sync time so a transient Maps failure (or a missing API key)
+      // when the block was first created doesn't permanently disable travel.
+      var personalLocation = withCalendarReadRetry_(function () {
+        return personalEvent.getLocation();
+      });
+      var trimmedLocation = personalLocation ? personalLocation.trim() : '';
+      var desiredAddressTag = looksLikeAddress_(trimmedLocation) ? trimmedLocation : '';
 
-      var eventHash = hashEventCalApp_(personalEvent);
+      var eventHash = hashEventValues_(
+        isAllDay,
+        startTime,
+        endTime,
+        allDayStartDate,
+        myStatus,
+        personalLocation
+      );
 
       if (blocksBySourceId[eventId]) {
         // Existing block — check if it needs updating
         var existingBlock = blocksBySourceId[eventId];
-        var existingHash = existingBlock.getTag('lastSyncHash');
+        var existingHash = withCalendarReadRetry_(function () {
+          return existingBlock.getTag('lastSyncHash');
+        });
 
-        if (existingHash !== eventHash) {
+        var existingAddressTag = withCalendarReadRetry_(function () {
+          return existingBlock.getTag('physicalAddress');
+        }) || '';
+
+        var hashChanged = existingHash !== eventHash;
+        var tagChanged = existingAddressTag !== desiredAddressTag;
+
+        if (hashChanged) {
           // Update times
-          if (personalEvent.isAllDayEvent()) {
-            existingBlock.setAllDayDate(personalEvent.getAllDayStartDate());
+          if (isAllDay) {
+            withCalendarRetry_(function () {
+              existingBlock.setAllDayDate(allDayStartDate);
+            });
           } else {
-            existingBlock.setTime(
-              personalEvent.getStartTime(),
-              personalEvent.getEndTime()
-            );
+            withCalendarRetry_(function () {
+              existingBlock.setTime(startTime, endTime);
+            });
           }
-          // Update hidden location tag (for travel blocking)
-          if (hasPhysicalAddress) {
-            existingBlock.setTag('physicalAddress', personalLocation.trim());
-          } else {
-            existingBlock.setTag('physicalAddress', '');
-          }
-          existingBlock.setTag('lastSyncHash', eventHash);
+        }
+        // Update hidden location tag (for travel blocking). Checked independently
+        // of the hash so blocks whose tag was never set (e.g. geocode failed when
+        // they were created) self-heal on the next run.
+        if (tagChanged) {
+          withCalendarRetry_(function () {
+            existingBlock.setTag('physicalAddress', desiredAddressTag);
+          });
+        }
+        if (hashChanged) {
+          withCalendarRetry_(function () {
+            existingBlock.setTag('lastSyncHash', eventHash);
+          });
+        }
+        if (hashChanged || tagChanged) {
           stats.personalUpdated++;
           Logger.log('CalBlock: Updated block for: ' + eventId);
         }
       } else {
         // New event — create a block (with rate-limit retry)
         var newBlock = withCalendarRetry_(function () {
-          if (personalEvent.isAllDayEvent()) {
-            return workCal.createAllDayEvent('Busy', personalEvent.getAllDayStartDate());
+          if (isAllDay) {
+            return workCal.createAllDayEvent('Busy', allDayStartDate);
           } else {
             return workCal.createEvent(
               'Busy',
-              personalEvent.getStartTime(),
-              personalEvent.getEndTime()
+              startTime,
+              endTime
             );
           }
         });
@@ -332,8 +438,8 @@ function syncPersonalToWork_(stats) {
           lastSyncHash: eventHash,
           managedBy: CONFIG.syncTagPrefix,
         };
-        if (hasPhysicalAddress) {
-          blockTags.physicalAddress = personalLocation.trim();
+        if (desiredAddressTag) {
+          blockTags.physicalAddress = desiredAddressTag;
         }
         setBlockMetadata_(
           newBlock,
@@ -347,9 +453,17 @@ function syncPersonalToWork_(stats) {
         Logger.log('CalBlock: Created block for personal event: ' + eventId);
       }
     } catch (e) {
-      stats.errors.push('Error processing personal event: ' + e.message);
+      personalProcessingHadErrors = true;
+      stats.errors.push('Error processing personal event: ' + calendarErrorMessage_(e));
     }
   });
+
+  if (personalProcessingHadErrors) {
+    stats.errors.push(
+      'Skipped personal orphan cleanup because one or more personal events could not be processed safely.'
+    );
+    return;
+  }
 
   // 5. Delete blocks for personal events that no longer exist
   Object.keys(blocksBySourceId).forEach(function (sourceId) {
@@ -361,7 +475,7 @@ function syncPersonalToWork_(stats) {
         stats.personalDeleted++;
         Logger.log('CalBlock: Deleted orphaned block for: ' + sourceId);
       } catch (e) {
-        stats.errors.push('Error deleting orphaned block: ' + e.message);
+        stats.errors.push('Error deleting orphaned block: ' + calendarErrorMessage_(e));
       }
     }
   });
@@ -378,25 +492,80 @@ function syncTravelBlocks_(stats) {
 
   const now = new Date();
   const endDate = new Date(now.getTime() + CONFIG.syncWindowDays * 24 * 60 * 60 * 1000);
-  const workCal = CalendarApp.getCalendarById(CONFIG.workCalendarId);
+  var workCal;
+  try {
+    workCal = withCalendarReadRetry_(function () {
+      return CalendarApp.getCalendarById(CONFIG.workCalendarId);
+    });
+    if (!workCal) {
+      stats.errors.push('Work calendar not found: ' + CONFIG.workCalendarId);
+      return;
+    }
+  } catch (e) {
+    stats.errors.push(
+      'Cannot access work calendar for travel sync. Error: ' + calendarErrorMessage_(e)
+    );
+    return;
+  }
 
   // 1. Get ALL work calendar events (real + synced) that have a physical address
   //    For regular work events: check the visible location field
   //    For [CalBlock] blocks: check the hidden 'physicalAddress' tag
   //    (personal events don't have a visible location — it's stored as a tag to preserve privacy)
-  const allWorkEvents = workCal.getEvents(now, endDate);
-  const eventsWithLocation = allWorkEvents.filter(function (event) {
-    // Skip travel blocks themselves
-    if (isTaggedEvent_(event, CONFIG.travelTagPrefix)) return false;
-    // Get the effective physical address (visible location or hidden tag)
-    var addr = getEffectiveAddress_(event);
-    if (!addr) return false;
-    // Skip events AT the home address — no travel needed
-    if (normalizeAddress_(addr) === normalizeAddress_(CONFIG.homeAddress)) {
-      Logger.log('CalBlock: Skipping travel for event at home address');
-      return false;
+  var allWorkEvents;
+  try {
+    allWorkEvents = withCalendarReadRetry_(function () {
+      return workCal.getEvents(now, endDate);
+    });
+  } catch (e) {
+    stats.errors.push(
+      'Cannot fetch work calendar events for travel sync; skipping travel sync so existing travel blocks are not deleted on a partial read. Error: ' +
+        calendarErrorMessage_(e)
+    );
+    return;
+  }
+
+  var eventsWithLocation = [];
+  var travelReadHadErrors = false;
+  allWorkEvents.forEach(function (event) {
+    try {
+      // Skip travel blocks themselves
+      if (isTaggedEvent_(event, CONFIG.travelTagPrefix)) return;
+      // Get the effective physical address (visible location or hidden tag)
+      var addr = getEffectiveAddress_(event);
+      if (!addr) return;
+      // Skip events AT the home address — no travel needed
+      if (normalizeAddress_(addr) === normalizeAddress_(CONFIG.homeAddress)) {
+        Logger.log('CalBlock: Skipping travel for event at home address');
+        return;
+      }
+
+      var startTime = withCalendarReadRetry_(function () {
+        return event.getStartTime();
+      });
+      var endTime = withCalendarReadRetry_(function () {
+        return event.getEndTime();
+      });
+      var rawEventId = withCalendarReadRetry_(function () {
+        return event.getId();
+      });
+      var eventTitle = withCalendarReadRetry_(function () {
+        return event.getTitle();
+      });
+
+      eventsWithLocation.push({
+        event: event,
+        eventId: normalizeEventId_(rawEventId),
+        location: addr,
+        title: eventTitle,
+        startTime: startTime,
+        endTime: endTime,
+        isCalBlock: isTaggedEvent_(event, CONFIG.syncTagPrefix),
+      });
+    } catch (e) {
+      travelReadHadErrors = true;
+      stats.errors.push('Error reading work event for travel sync: ' + calendarErrorMessage_(e));
     }
-    return true;
   });
 
   Logger.log(
@@ -408,65 +577,102 @@ function syncTravelBlocks_(stats) {
   //      - "abc123" or "abc123@google.com" for regular events
   //      - "abc123_20260325T060000Z" for recurring instances
   //    We normalize to avoid duplicate blocks on each sync cycle.
-  const existingTravelBlocks = getTaggedEvents_(workCal, CONFIG.travelTagPrefix, now, endDate);
-  const travelBlocksByLinkedId = {};
+  var existingTravelBlocks;
+  try {
+    existingTravelBlocks = getTaggedEvents_(workCal, CONFIG.travelTagPrefix, now, endDate);
+  } catch (e) {
+    stats.errors.push(
+      'Cannot read existing travel blocks; skipping travel sync so travel blocks are not duplicated or deleted from a partial read. Error: ' +
+        calendarErrorMessage_(e)
+    );
+    return;
+  }
+
+  var travelBlocksByLinkedId = {};
+  var existingTravelBlockReadFailed = false;
   existingTravelBlocks.forEach(function (block) {
-    var linkedId = block.getTag('linkedEventId');
-    if (!linkedId) {
-      linkedId = extractIdFromDescription_(block.getDescription(), 'linkedId');
-    }
-    var direction = block.getTag('travelDirection');
-    if (!direction) {
-      direction = extractIdFromDescription_(block.getDescription(), 'direction');
-    }
-    if (!direction) {
-      direction = 'to';
-    }
-    if (linkedId) {
-      var normKey = normalizeEventId_(linkedId) + '_' + direction;
-      if (travelBlocksByLinkedId[normKey]) {
-        // Duplicate detected — delete this one, keep the first
-        try {
-          block.deleteEvent();
-          stats.travelDeleted++;
-          Logger.log('CalBlock: Deleted duplicate travel block: ' + normKey);
-        } catch (e) {
-          stats.errors.push('Error deleting duplicate travel block: ' + e.message);
-        }
-      } else {
-        travelBlocksByLinkedId[normKey] = block;
+    try {
+      var linkedId = withCalendarReadRetry_(function () {
+        return block.getTag('linkedEventId');
+      });
+      var description = null;
+      if (!linkedId) {
+        description = withCalendarReadRetry_(function () {
+          return block.getDescription();
+        });
+        linkedId = extractIdFromDescription_(description, 'linkedId');
       }
+      var direction = withCalendarReadRetry_(function () {
+        return block.getTag('travelDirection');
+      });
+      if (!direction) {
+        if (description === null) {
+          description = withCalendarReadRetry_(function () {
+            return block.getDescription();
+          });
+        }
+        direction = extractIdFromDescription_(description, 'direction');
+      }
+      if (!direction) {
+        direction = 'to';
+      }
+      if (linkedId) {
+        var normKey = normalizeEventId_(linkedId) + '_' + direction;
+        if (travelBlocksByLinkedId[normKey]) {
+          // Duplicate detected — delete this one, keep the first
+          try {
+            withCalendarRetry_(function () {
+              block.deleteEvent();
+            });
+            stats.travelDeleted++;
+            Logger.log('CalBlock: Deleted duplicate travel block: ' + normKey);
+          } catch (e) {
+            stats.errors.push('Error deleting duplicate travel block: ' + calendarErrorMessage_(e));
+          }
+        } else {
+          travelBlocksByLinkedId[normKey] = block;
+        }
+      }
+    } catch (e) {
+      existingTravelBlockReadFailed = true;
+      stats.errors.push('Error reading existing travel block metadata: ' + calendarErrorMessage_(e));
     }
   });
+  if (existingTravelBlockReadFailed) {
+    stats.errors.push(
+      'Skipped travel sync because existing travel block metadata could not be read safely.'
+    );
+    return;
+  }
 
   Logger.log('CalBlock: Found ' + existingTravelBlocks.length + ' existing travel blocks');
 
   // Sort events by start time for chaining
   eventsWithLocation.sort(function (a, b) {
-    return a.getStartTime().getTime() - b.getStartTime().getTime();
+    return a.startTime.getTime() - b.startTime.getTime();
   });
 
-  const processedKeys = {};
+  var processedKeys = {};
+  var travelProcessingHadErrors = false;
 
   // 3. Create/update travel blocks
   for (var i = 0; i < eventsWithLocation.length; i++) {
-    var event = eventsWithLocation[i];
-    var rawEventId = event.getId();
-    var eventId = normalizeEventId_(rawEventId);  // Normalized for consistent matching
-    var eventLocation = getEffectiveAddress_(event); // reads visible location or hidden tag
-    var eventTitle = event.getTitle();
+    var eventInfo = eventsWithLocation[i];
+    var eventId = eventInfo.eventId;  // Normalized for consistent matching
+    var eventLocation = eventInfo.location;
+    var eventTitle = eventInfo.title;
 
     // For [CalBlock] blocks, the title is "Busy" — use a more descriptive travel block title
-    var travelLabel = isTaggedEvent_(event, CONFIG.syncTagPrefix) ? 'Personal event' : eventTitle;
+    var travelLabel = eventInfo.isCalBlock ? 'Personal event' : eventTitle;
 
     try {
       // --- TRAVEL TO EVENT ---
       var origin;
       if (i > 0) {
         var prevEvent = eventsWithLocation[i - 1];
-        var prevLoc = getEffectiveAddress_(prevEvent);
+        var prevLoc = prevEvent.location;
         // Only chain from previous event if it ends within 4 hours of this one starting
-        var gap = event.getStartTime().getTime() - prevEvent.getEndTime().getTime();
+        var gap = eventInfo.startTime.getTime() - prevEvent.endTime.getTime();
         if (prevLoc && gap < 4 * 60 * 60 * 1000) {
           origin = prevLoc;
         } else {
@@ -492,7 +698,7 @@ function syncTravelBlocks_(stats) {
 
       var totalMinutes = travelMinutes + CONFIG.travelTimeBufferMin;
       var travelHash = hashString_(
-        event.getStartTime().getTime() + '|' + eventLocation + '|' + origin + '|to'
+        eventInfo.startTime.getTime() + '|' + eventLocation + '|' + origin + '|' + travelMinutes + '|to'
       );
 
       var toKey = eventId + '_to';
@@ -501,24 +707,34 @@ function syncTravelBlocks_(stats) {
       if (travelBlocksByLinkedId[toKey]) {
         // Update existing travel block if needed
         var existingBlock = travelBlocksByLinkedId[toKey];
-        var existingHash = existingBlock.getTag('lastSyncHash');
+        var existingHash = withCalendarReadRetry_(function () {
+          return existingBlock.getTag('lastSyncHash');
+        });
 
         if (existingHash !== travelHash) {
-          var toStart = new Date(event.getStartTime().getTime() - totalMinutes * 60 * 1000);
-          existingBlock.setTime(toStart, event.getStartTime());
-          existingBlock.setTitle(CONFIG.travelTagPrefix + ' → ' + travelLabel);
-          existingBlock.setTag('lastSyncHash', travelHash);
-          existingBlock.setTag('travelMinutes', String(totalMinutes));
+          var toStart = new Date(eventInfo.startTime.getTime() - totalMinutes * 60 * 1000);
+          withCalendarRetry_(function () {
+            existingBlock.setTime(toStart, eventInfo.startTime);
+          });
+          withCalendarRetry_(function () {
+            existingBlock.setTitle(CONFIG.travelTagPrefix + ' → ' + travelLabel);
+          });
+          withCalendarRetry_(function () {
+            existingBlock.setTag('lastSyncHash', travelHash);
+          });
+          withCalendarRetry_(function () {
+            existingBlock.setTag('travelMinutes', String(totalMinutes));
+          });
           stats.travelUpdated++;
         }
       } else {
         // Create new travel-to block (with rate-limit retry)
-        var toStart = new Date(event.getStartTime().getTime() - totalMinutes * 60 * 1000);
+        var toStart = new Date(eventInfo.startTime.getTime() - totalMinutes * 60 * 1000);
         var toBlock = withCalendarRetry_(function () {
           return workCal.createEvent(
             CONFIG.travelTagPrefix + ' → ' + travelLabel,
             toStart,
-            event.getStartTime()
+            eventInfo.startTime
           );
         });
 
@@ -548,7 +764,7 @@ function syncTravelBlocks_(stats) {
       var needsReturn = true;
       if (i < eventsWithLocation.length - 1) {
         var nextEvent = eventsWithLocation[i + 1];
-        var nextGap = nextEvent.getStartTime().getTime() - event.getEndTime().getTime();
+        var nextGap = nextEvent.startTime.getTime() - eventInfo.endTime.getTime();
         // If the next event with a location is within 4 hours, we'll chain to it instead
         if (nextGap < 4 * 60 * 60 * 1000) {
           needsReturn = false;
@@ -559,7 +775,7 @@ function syncTravelBlocks_(stats) {
         var returnMinutes = getCachedTravelTime_(eventLocation, CONFIG.homeAddress);
         var returnTotal = returnMinutes + CONFIG.travelTimeBufferMin;
         var returnHash = hashString_(
-          event.getEndTime().getTime() + '|' + eventLocation + '|' + CONFIG.homeAddress + '|from'
+          eventInfo.endTime.getTime() + '|' + eventLocation + '|' + CONFIG.homeAddress + '|' + returnMinutes + '|from'
         );
 
         var fromKey = eventId + '_from';
@@ -567,23 +783,33 @@ function syncTravelBlocks_(stats) {
 
         if (travelBlocksByLinkedId[fromKey]) {
           var existingReturn = travelBlocksByLinkedId[fromKey];
-          var existingReturnHash = existingReturn.getTag('lastSyncHash');
+          var existingReturnHash = withCalendarReadRetry_(function () {
+            return existingReturn.getTag('lastSyncHash');
+          });
 
           if (existingReturnHash !== returnHash) {
-            var fromEnd = new Date(event.getEndTime().getTime() + returnTotal * 60 * 1000);
-            existingReturn.setTime(event.getEndTime(), fromEnd);
-            existingReturn.setTitle(CONFIG.travelTagPrefix + ' ← ' + travelLabel);
-            existingReturn.setTag('lastSyncHash', returnHash);
-            existingReturn.setTag('travelMinutes', String(returnTotal));
+            var fromEnd = new Date(eventInfo.endTime.getTime() + returnTotal * 60 * 1000);
+            withCalendarRetry_(function () {
+              existingReturn.setTime(eventInfo.endTime, fromEnd);
+            });
+            withCalendarRetry_(function () {
+              existingReturn.setTitle(CONFIG.travelTagPrefix + ' ← ' + travelLabel);
+            });
+            withCalendarRetry_(function () {
+              existingReturn.setTag('lastSyncHash', returnHash);
+            });
+            withCalendarRetry_(function () {
+              existingReturn.setTag('travelMinutes', String(returnTotal));
+            });
             stats.travelUpdated++;
           }
         } else {
           // Create new return travel block (with rate-limit retry)
-          var fromEnd = new Date(event.getEndTime().getTime() + returnTotal * 60 * 1000);
+          var fromEnd = new Date(eventInfo.endTime.getTime() + returnTotal * 60 * 1000);
           var fromBlock = withCalendarRetry_(function () {
             return workCal.createEvent(
               CONFIG.travelTagPrefix + ' ← ' + travelLabel,
-              event.getEndTime(),
+              eventInfo.endTime,
               fromEnd
             );
           });
@@ -610,10 +836,18 @@ function syncTravelBlocks_(stats) {
         }
       }
     } catch (e) {
+      travelProcessingHadErrors = true;
       stats.errors.push(
-        'Error processing travel for event ' + redactIdentifier_(eventId) + ': ' + e.message
+        'Error processing travel for event ' + redactIdentifier_(eventId) + ': ' + calendarErrorMessage_(e)
       );
     }
+  }
+
+  if (travelReadHadErrors || travelProcessingHadErrors) {
+    stats.errors.push(
+      'Skipped travel orphan cleanup because one or more work events could not be processed safely.'
+    );
+    return;
   }
 
   // 4. Delete orphaned travel blocks
@@ -626,7 +860,7 @@ function syncTravelBlocks_(stats) {
         stats.travelDeleted++;
         Logger.log('CalBlock: Deleted orphaned travel block: ' + key);
       } catch (e) {
-        stats.errors.push('Error deleting orphaned travel block: ' + e.message);
+        stats.errors.push('Error deleting orphaned travel block: ' + calendarErrorMessage_(e));
       }
     }
   });
@@ -642,59 +876,91 @@ function cleanupOrphans_(stats) {
 }
 
 // ---------------------------------------------------------------------------
-// GOOGLE MAPS API — Travel Time Calculation with Caching
+// GOOGLE MAPS API — Travel Time Calculation with Caching (Routes API)
 // ---------------------------------------------------------------------------
-function getCachedTravelTime_(origin, destination) {
-  var cache = CacheService.getScriptCache();
-  var cacheKey = 'travel_' + hashString_(origin + '|' + destination);
-  var cached = cache.get(cacheKey);
+// Per-execution memos (Apps Script globals reset every run). They stop one
+// failing address/route from being re-requested for every recurring instance.
+var travelRunMemo_ = {};
+var geocodeRunMemo_ = {};
 
-  if (cached) {
-    Logger.log('CalBlock: Cache hit for travel route ' + redactIdentifier_(cacheKey));
-    return parseInt(cached, 10);
-  }
-
-  var minutes = fetchTravelTime_(origin, destination);
-
-  // Cache for configured duration (max 6 hours — Apps Script cache limit)
-  var cacheSecs = Math.min(CONFIG.mapsCacheDurationHours * 3600, 21600);
-  cache.put(cacheKey, String(minutes), cacheSecs);
-
-  return minutes;
+/** Maps cache lifetime in seconds (CacheService caps entries at 6 hours). */
+function mapsCacheSeconds_() {
+  return Math.min(CONFIG.mapsCacheDurationHours * 3600, 21600);
 }
 
-function fetchTravelTime_(origin, destination) {
-  try {
-    var url =
-      'https://maps.googleapis.com/maps/api/directions/json' +
-      '?origin=' + encodeURIComponent(origin) +
-      '&destination=' + encodeURIComponent(destination) +
-      '&mode=driving' +
-      '&traffic_model=pessimistic' +
-      '&departure_time=now' +
-      '&key=' + CONFIG.mapsApiKey;
+/**
+ * Driving minutes from origin to destination via the Routes API. Successful
+ * results are cached; on failure returns defaultTravelMinutes without caching
+ * so the next run retries.
+ */
+function getCachedTravelTime_(origin, destination) {
+  var routeId = redactIdentifier_(origin + '|' + destination);
+  var cacheKey = 'travel2_' + hashString_(origin + '|' + destination);
+  if (travelRunMemo_.hasOwnProperty(cacheKey)) return travelRunMemo_[cacheKey];
 
-    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    var data = JSON.parse(response.getContentText());
+  var cache = CacheService.getScriptCache();
+  var cached = cache.get(cacheKey);
+  if (cached) {
+    Logger.log('CalBlock: Cache hit for travel route ' + routeId);
+    travelRunMemo_[cacheKey] = parseInt(cached, 10);
+    return travelRunMemo_[cacheKey];
+  }
 
-    if (data.status === 'OK' && data.routes && data.routes.length > 0) {
-      var leg = data.routes[0].legs[0];
-      // Prefer duration_in_traffic if available (pessimistic)
-      var seconds = leg.duration_in_traffic
-        ? leg.duration_in_traffic.value
-        : leg.duration.value;
-      var minutes = Math.ceil(seconds / 60);
-      Logger.log(
-        'CalBlock: Maps API returned ' + minutes + ' min for route ' + redactIdentifier_(origin + '|' + destination)
-      );
-      return minutes;
-    } else {
-      Logger.log('CalBlock: Maps API returned status: ' + data.status + ' — using default');
-      return CONFIG.defaultTravelMinutes;
-    }
-  } catch (e) {
-    Logger.log('CalBlock: Maps API error — ' + e.message + ' — using default');
+  var result = callRoutesApi_(origin, destination);
+  if (result.minutes === null) {
+    Logger.log('CalBlock: Routes API failed for route ' + routeId + ' (' + result.error + ') — using default');
+    travelRunMemo_[cacheKey] = CONFIG.defaultTravelMinutes;
     return CONFIG.defaultTravelMinutes;
+  }
+
+  Logger.log('CalBlock: Routes API returned ' + result.minutes + ' min for route ' + routeId);
+  cache.put(cacheKey, String(result.minutes), mapsCacheSeconds_());
+  travelRunMemo_[cacheKey] = result.minutes;
+  return result.minutes;
+}
+
+/**
+ * Low-level Routes API call. Returns { minutes: number|null, error: string|null }.
+ */
+function callRoutesApi_(origin, destination) {
+  try {
+    var response = UrlFetchApp.fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        'X-Goog-Api-Key': CONFIG.mapsApiKey,
+        'X-Goog-FieldMask': 'routes.duration,routes.staticDuration',
+      },
+      payload: JSON.stringify({
+        origin: { address: origin },
+        destination: { address: destination },
+        travelMode: 'DRIVE',
+        routingPreference: 'TRAFFIC_AWARE_OPTIMAL',
+        trafficModel: 'PESSIMISTIC',
+      }),
+      muteHttpExceptions: true,
+    });
+    var data = JSON.parse(response.getContentText() || '{}');
+
+    if (data.error) {
+      return {
+        minutes: null,
+        error: (data.error.status || response.getResponseCode()) + ': ' + data.error.message,
+      };
+    }
+    if (!data.routes || data.routes.length === 0) {
+      return { minutes: null, error: 'no route found' };
+    }
+    // duration includes traffic; staticDuration is the no-traffic estimate
+    var route = data.routes[0];
+    var durationStr = route.duration || route.staticDuration;
+    var seconds = parseInt(String(durationStr).replace(/s$/, ''), 10);
+    if (isNaN(seconds)) {
+      return { minutes: null, error: 'unparseable duration: ' + durationStr };
+    }
+    return { minutes: Math.ceil(seconds / 60), error: null };
+  } catch (e) {
+    return { minutes: null, error: e.message };
   }
 }
 
@@ -730,7 +996,9 @@ function fetchPersonalEventsAdvanced_(calendarId, startDate, endDate) {
       options.pageToken = pageToken;
     }
 
-    var response = Calendar.Events.list(calendarId, options);
+    var response = withCalendarReadRetry_(function () {
+      return Calendar.Events.list(calendarId, options);
+    });
 
     if (response.items) {
       allEvents = allEvents.concat(response.items);
@@ -757,19 +1025,26 @@ function fetchPersonalEventsAdvanced_(calendarId, startDate, endDate) {
  */
 function getEffectiveAddress_(event) {
   // First check the visible location field
-  var loc = event.getLocation();
+  var loc = withCalendarReadRetry_(function () {
+    return event.getLocation();
+  });
   if (loc && loc.trim().length > 0 && isPhysicalAddress_(loc.trim())) {
     return loc.trim();
   }
 
   // For CalBlock blocks, check the hidden tag
-  var taggedAddress = event.getTag('physicalAddress');
+  var taggedAddress = withCalendarReadRetry_(function () {
+    return event.getTag('physicalAddress');
+  });
   if (taggedAddress && taggedAddress.trim().length > 0) {
-    // Already validated as physical when it was stored — but re-check
-    // in case the validation logic has been updated
+    // Stored after a heuristic check only — confirm with Maps here
     if (isPhysicalAddress_(taggedAddress.trim())) {
       return taggedAddress.trim();
     }
+    Logger.log(
+      'CalBlock: Ignoring non-physical location for travel: ' +
+        redactIdentifier_(taggedAddress.trim())
+    );
   }
 
   return null;
@@ -779,7 +1054,9 @@ function getEffectiveAddress_(event) {
  * Get all events in a range that are managed by CalBlock (identified by tag).
  */
 function getTaggedEvents_(calendar, tagPrefix, startDate, endDate) {
-  var allEvents = calendar.getEvents(startDate, endDate);
+  var allEvents = withCalendarReadRetry_(function () {
+    return calendar.getEvents(startDate, endDate);
+  });
   return allEvents.filter(function (event) {
     return isTaggedEvent_(event, tagPrefix);
   });
@@ -789,11 +1066,15 @@ function getTaggedEvents_(calendar, tagPrefix, startDate, endDate) {
  * Check if an event is managed by CalBlock.
  */
 function isTaggedEvent_(event, tagPrefix) {
-  var managedBy = event.getTag('managedBy');
+  var managedBy = withCalendarReadRetry_(function () {
+    return event.getTag('managedBy');
+  });
   if (managedBy === tagPrefix) return true;
 
   // Fallback: check description for tag prefix
-  var desc = event.getDescription() || '';
+  var desc = withCalendarReadRetry_(function () {
+    return event.getDescription();
+  }) || '';
   return desc.indexOf(tagPrefix) === 0;
 }
 
@@ -810,6 +1091,19 @@ function isTaggedEvent_(event, tagPrefix) {
  */
 function isPhysicalAddress_(location) {
   // --- Layer 1: Heuristic reject ---
+  if (!looksLikeAddress_(location)) return false;
+
+  // --- Layer 2: Google Maps Geocoding API validation ---
+  if (!CONFIG.mapsApiKey) return false;
+  return isGeocodableAddress_(location);
+}
+
+/**
+ * Cheap heuristic check (no API calls): rejects empty strings, URLs, video
+ * call links, phone numbers and generic labels like "Zoom" or "TBD".
+ */
+function looksLikeAddress_(location) {
+  if (!location) return false;
   var loc = location.toLowerCase().trim();
 
   // Reject URLs and video call links
@@ -833,9 +1127,16 @@ function isPhysicalAddress_(location) {
   // Reject very short generic strings (1-3 chars) — unlikely to be addresses
   if (loc.length <= 3) return false;
 
-  // --- Layer 2: Google Maps Geocoding API validation ---
-  if (!CONFIG.mapsApiKey) return false;
-  return isGeocodableAddress_(location);
+  return true;
+}
+
+/** Raw Geocoding API call; returns the parsed JSON response. */
+function callGeocodeApi_(location) {
+  var url =
+    'https://maps.googleapis.com/maps/api/geocode/json' +
+    '?address=' + encodeURIComponent(location) +
+    '&key=' + CONFIG.mapsApiKey;
+  return JSON.parse(UrlFetchApp.fetch(url, { muteHttpExceptions: true }).getContentText());
 }
 
 /**
@@ -843,93 +1144,90 @@ function isPhysicalAddress_(location) {
  * to a physical place. Returns true only if the result type indicates a
  * real-world location you could drive to.
  *
- * Results are cached for mapsCacheDurationHours to avoid repeat API calls.
+ * Definitive answers are cached for mapsCacheDurationHours. API failures
+ * (bad key, quota, network) THROW instead of returning false: the travel
+ * sync then records an error and skips orphan cleanup, rather than treating
+ * every address as non-physical and deleting all travel blocks.
  */
 function isGeocodableAddress_(location) {
-  var cache = CacheService.getScriptCache();
-  var cacheKey = 'geo_' + hashString_(location.toLowerCase().trim());
-  var cached = cache.get(cacheKey);
-
-  if (cached !== null) {
-    return cached === 'true';
+  var cacheKey = 'geo2_' + hashString_(location.toLowerCase().trim());
+  if (geocodeRunMemo_.hasOwnProperty(cacheKey)) {
+    var memo = geocodeRunMemo_[cacheKey];
+    if (memo instanceof Error) throw memo;
+    return memo;
   }
 
+  var cache = CacheService.getScriptCache();
+  var cached = cache.get(cacheKey);
+  if (cached !== null) {
+    geocodeRunMemo_[cacheKey] = cached === 'true';
+    return geocodeRunMemo_[cacheKey];
+  }
+
+  var data;
   try {
-    var url =
-      'https://maps.googleapis.com/maps/api/geocode/json' +
-      '?address=' + encodeURIComponent(location) +
-      '&key=' + CONFIG.mapsApiKey;
+    data = callGeocodeApi_(location);
+  } catch (e) {
+    data = { status: 'FETCH_ERROR', error_message: e.message };
+  }
 
-    var response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    var data = JSON.parse(response.getContentText());
+  if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') {
+    var err = new Error(
+      'Geocoding API ' + data.status + (data.error_message ? ': ' + data.error_message : '')
+    );
+    Logger.log('CalBlock: Geocode ' + redactIdentifier_(location) + ' failed — ' + err.message);
+    geocodeRunMemo_[cacheKey] = err;
+    throw err;
+  }
 
-    var isPhysical = false;
+  var isPhysical = false;
+  var types = [];
+  if (data.results && data.results.length > 0) {
+    var result = data.results[0];
+    types = result.types || [];
 
-    if (data.status === 'OK' && data.results && data.results.length > 0) {
-      var result = data.results[0];
-      var types = result.types || [];
+    // These result types indicate a real physical place
+    var physicalTypes = [
+      'street_address',    // "123 Collins St, Melbourne"
+      'premise',           // A named building or complex
+      'subpremise',        // A unit/suite within a building
+      'establishment',     // A business / named place
+      'point_of_interest', // A landmark or POI
+      'route',             // A street name (partial address)
+      'intersection',      // A street intersection
+      'airport',           // An airport
+      'park',              // A park
+      'train_station',     // A station
+      'transit_station',   // A transit hub
+      'bus_station',       // A bus station
+    ];
 
-      // These result types indicate a real physical place
-      var physicalTypes = [
-        'street_address',    // "123 Collins St, Melbourne"
-        'premise',           // A named building or complex
-        'subpremise',        // A unit/suite within a building
-        'establishment',     // A business / named place
-        'point_of_interest', // A landmark or POI
-        'route',             // A street name (partial address)
-        'intersection',      // A street intersection
-        'airport',           // An airport
-        'park',              // A park
-        'train_station',     // A station
-        'transit_station',   // A transit hub
-        'bus_station',       // A bus station
-      ];
-
-      for (var i = 0; i < types.length; i++) {
-        if (physicalTypes.indexOf(types[i]) !== -1) {
-          isPhysical = true;
-          break;
-        }
+    for (var i = 0; i < types.length; i++) {
+      if (physicalTypes.indexOf(types[i]) !== -1) {
+        isPhysical = true;
+        break;
       }
-
-      // Also accept if the result has a geometry location_type of ROOFTOP or
-      // RANGE_INTERPOLATED — these indicate precise street-level geocoding
-      if (!isPhysical && result.geometry) {
-        var locationType = result.geometry.location_type;
-        if (locationType === 'ROOFTOP' || locationType === 'RANGE_INTERPOLATED') {
-          isPhysical = true;
-        }
-      }
-
-      Logger.log(
-        'CalBlock: Geocode ' +
-          redactIdentifier_(location) +
-          ' → ' +
-          (isPhysical ? 'PHYSICAL' : 'NOT PHYSICAL') +
-          ' (types: ' +
-          types.join(', ') +
-          ')'
-      );
-    } else {
-      Logger.log(
-        'CalBlock: Geocode ' +
-          redactIdentifier_(location) +
-          ' → NO RESULTS (status: ' +
-          data.status +
-          ')'
-      );
     }
 
-    // Cache the result
-    var cacheSecs = Math.min(CONFIG.mapsCacheDurationHours * 3600, 21600);
-    cache.put(cacheKey, String(isPhysical), cacheSecs);
-
-    return isPhysical;
-  } catch (e) {
-    Logger.log('CalBlock: Geocoding error for ' + redactIdentifier_(location) + ': ' + e.message);
-    // On error, assume it's NOT a physical address (safe default — don't create wrong blocks)
-    return false;
+    // Also accept ROOFTOP / RANGE_INTERPOLATED — precise street-level geocoding
+    if (!isPhysical && result.geometry) {
+      var locationType = result.geometry.location_type;
+      if (locationType === 'ROOFTOP' || locationType === 'RANGE_INTERPOLATED') {
+        isPhysical = true;
+      }
+    }
   }
+
+  Logger.log(
+    'CalBlock: Geocode ' +
+      redactIdentifier_(location) +
+      ' → ' +
+      (isPhysical ? 'PHYSICAL' : 'NOT PHYSICAL') +
+      ' (status: ' + data.status + ', types: ' + types.join(', ') + ')'
+  );
+  cache.put(cacheKey, String(isPhysical), mapsCacheSeconds_());
+  geocodeRunMemo_[cacheKey] = isPhysical;
+  return isPhysical;
 }
 
 /**
@@ -975,14 +1273,42 @@ function normalizeAddress_(address) {
  * Create a hash of a CalendarApp event's time, status, and location for change detection.
  */
 function hashEventCalApp_(event) {
-  var str;
-  if (event.isAllDayEvent()) {
-    str = 'allday|' + event.getAllDayStartDate().getTime();
+  var isAllDay = withCalendarReadRetry_(function () {
+    return event.isAllDayEvent();
+  });
+  var startTime = null;
+  var endTime = null;
+  var allDayStartDate = null;
+  if (isAllDay) {
+    allDayStartDate = withCalendarReadRetry_(function () {
+      return event.getAllDayStartDate();
+    });
   } else {
-    str = event.getStartTime().getTime() + '|' + event.getEndTime().getTime();
+    startTime = withCalendarReadRetry_(function () {
+      return event.getStartTime();
+    });
+    endTime = withCalendarReadRetry_(function () {
+      return event.getEndTime();
+    });
   }
-  str += '|' + (event.getMyStatus() || 'owner');
-  str += '|' + (event.getLocation() || '');
+  var myStatus = withCalendarReadRetry_(function () {
+    return event.getMyStatus();
+  });
+  var location = withCalendarReadRetry_(function () {
+    return event.getLocation();
+  });
+  return hashEventValues_(isAllDay, startTime, endTime, allDayStartDate, myStatus, location);
+}
+
+function hashEventValues_(isAllDay, startTime, endTime, allDayStartDate, myStatus, location) {
+  var str;
+  if (isAllDay) {
+    str = 'allday|' + allDayStartDate.getTime();
+  } else {
+    str = startTime.getTime() + '|' + endTime.getTime();
+  }
+  str += '|' + (myStatus || 'owner');
+  str += '|' + (location || '');
   return hashString_(str);
 }
 
@@ -1009,8 +1335,74 @@ function redactIdentifier_(value) {
 // RATE LIMIT HANDLING — Retry with exponential backoff
 // ---------------------------------------------------------------------------
 
+function calendarErrorMessage_(e) {
+  if (!e) return 'Unknown error';
+  return e.message || String(e);
+}
+
+function isCalendarRateLimitError_(e) {
+  var message = calendarErrorMessage_(e);
+  return (
+    message.indexOf('too many calendars or calendar events') !== -1 ||
+    message.indexOf('Rate Limit Exceeded') !== -1 ||
+    message.indexOf('Calendar usage limits exceeded') !== -1
+  );
+}
+
+function isCalendarTransientError_(e) {
+  var message = calendarErrorMessage_(e).toLowerCase();
+  return (
+    message.indexOf('service unavailable') !== -1 ||
+    message.indexOf('temporarily unavailable') !== -1 ||
+    message.indexOf('server error') !== -1 ||
+    message.indexOf('backend error') !== -1 ||
+    message.indexOf('internal error') !== -1
+  );
+}
+
+function isCalendarRetriableError_(e) {
+  return isCalendarRateLimitError_(e) || isCalendarTransientError_(e);
+}
+
 /**
- * Wrap a Calendar API call with retry logic for Google's rate limit errors.
+ * Retry Calendar reads on transient Google service failures. Reads do not use
+ * the write throttle on success, otherwise normal sync runs become too slow.
+ */
+function withCalendarReadRetry_(fn, maxRetries) {
+  maxRetries = maxRetries || 3;
+  var baseDelay = 1000; // 1 second
+
+  for (var attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (isCalendarRetriableError_(e) && attempt < maxRetries) {
+        if (isCalendarRateLimitError_(e)) {
+          escalateThrottle_();
+        }
+        var delay = baseDelay * Math.pow(2, attempt); // 1s, 2s, 4s
+        Logger.log(
+          'CalBlock: Calendar read failed (' +
+            calendarErrorMessage_(e) +
+            ') — retrying in ' +
+            delay / 1000 +
+            's (attempt ' +
+            (attempt + 1) +
+            '/' +
+            maxRetries +
+            ')'
+        );
+        Utilities.sleep(delay);
+      } else {
+        throw e;
+      }
+    }
+  }
+}
+
+/**
+ * Wrap a Calendar API write with retry logic for Google's rate limit and
+ * transient service-unavailable errors.
  * Google Calendar returns "You have been creating or deleting too many
  * calendars or calendar events in a short time" when the quota is exceeded.
  *
@@ -1035,18 +1427,24 @@ function withCalendarRetry_(fn, maxRetries) {
       calendarThrottle_();
       return result;
     } catch (e) {
-      var isRateLimit =
-        e.message &&
-        (e.message.indexOf('too many calendars or calendar events') !== -1 ||
-         e.message.indexOf('Rate Limit Exceeded') !== -1 ||
-         e.message.indexOf('Calendar usage limits exceeded') !== -1);
+      var isRateLimit = isCalendarRateLimitError_(e);
+      var isRetriable = isRateLimit || isCalendarTransientError_(e);
 
-      if (isRateLimit && attempt < maxRetries) {
-        escalateThrottle_();
+      if (isRetriable && attempt < maxRetries) {
+        if (isRateLimit) {
+          escalateThrottle_();
+        }
         var delay = baseDelay * Math.pow(2, attempt); // 5s, 10s, 20s, 40s, 80s
         Logger.log(
-          'CalBlock: Rate limited — retrying in ' + (delay / 1000) +
-          's (attempt ' + (attempt + 1) + '/' + maxRetries + ')'
+          'CalBlock: Calendar write failed (' +
+            calendarErrorMessage_(e) +
+            ') — retrying in ' +
+            delay / 1000 +
+            's (attempt ' +
+            (attempt + 1) +
+            '/' +
+            maxRetries +
+            ')'
         );
         Utilities.sleep(delay);
       } else {
@@ -1105,6 +1503,29 @@ function runSyncNow() {
 }
 
 /**
+ * Diagnose Maps setup: calls the Geocoding and Routes APIs directly (no cache)
+ * and logs Google's raw status / error message.
+ * Edit TEST_ADDRESS if you like, then Run → testMapsApi.
+ */
+function testMapsApi() {
+  var TEST_ADDRESS = 'Federation Square, Melbourne VIC 3000';
+  var geo = callGeocodeApi_(TEST_ADDRESS);
+  Logger.log(
+    'Geocoding API: status=' + geo.status +
+      (geo.error_message ? ' error=' + geo.error_message : '') +
+      (geo.results && geo.results[0]
+        ? ' types=' + (geo.results[0].types || []).join(',') +
+          ' location_type=' + (geo.results[0].geometry || {}).location_type
+        : '')
+  );
+  var route = callRoutesApi_(CONFIG.homeAddress, TEST_ADDRESS);
+  Logger.log(
+    'Routes API: ' +
+      (route.minutes !== null ? 'status=OK duration=' + route.minutes + ' min' : 'FAILED error=' + route.error)
+  );
+}
+
+/**
  * View the last sync stats (check Logs after running).
  */
 function viewLastSyncStats() {
@@ -1122,34 +1543,44 @@ function viewLastSyncStats() {
  * Use this to clean up if something goes wrong or to remove duplicates.
  */
 function purgeAllCalBlockEvents() {
-  var workCal = CalendarApp.getCalendarById(CONFIG.workCalendarId);
+  var workCal = withCalendarReadRetry_(function () {
+    return CalendarApp.getCalendarById(CONFIG.workCalendarId);
+  });
   var now = new Date();
   var endDate = new Date(now.getTime() + CONFIG.syncWindowDays * 24 * 60 * 60 * 1000);
-  var allEvents = workCal.getEvents(now, endDate);
+  var allEvents = withCalendarReadRetry_(function () {
+    return workCal.getEvents(now, endDate);
+  });
 
   var deleted = 0;
   allEvents.forEach(function (event) {
-    var shouldDelete = false;
+    try {
+      var shouldDelete = false;
 
-    // Check current tags
-    if (
-      isTaggedEvent_(event, CONFIG.syncTagPrefix) ||
-      isTaggedEvent_(event, CONFIG.travelTagPrefix)
-    ) {
-      shouldDelete = true;
-    }
+      // Check current tags
+      if (
+        isTaggedEvent_(event, CONFIG.syncTagPrefix) ||
+        isTaggedEvent_(event, CONFIG.travelTagPrefix)
+      ) {
+        shouldDelete = true;
+      }
 
-    // Also check legacy [CalSync] tags from before rename
-    if (
-      isTaggedEvent_(event, '[CalSync]') ||
-      isTaggedEvent_(event, '[Travel]')
-    ) {
-      shouldDelete = true;
-    }
+      // Also check legacy [CalSync] tags from before rename
+      if (
+        isTaggedEvent_(event, '[CalSync]') ||
+        isTaggedEvent_(event, '[Travel]')
+      ) {
+        shouldDelete = true;
+      }
 
-    if (shouldDelete) {
-      event.deleteEvent();
-      deleted++;
+      if (shouldDelete) {
+        withCalendarRetry_(function () {
+          event.deleteEvent();
+        });
+        deleted++;
+      }
+    } catch (e) {
+      Logger.log('CalBlock: Skipped event during purge because Calendar failed: ' + calendarErrorMessage_(e));
     }
   });
 
